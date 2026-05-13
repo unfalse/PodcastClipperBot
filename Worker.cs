@@ -62,10 +62,16 @@ public class Worker : BackgroundService
 
         var chatId = message.Chat.Id;
 
-        // Ожидаем команду формата: /clip https://rss.com/feed.xml 5 00:10:00 00:15:00
+        // Принимаем как /clip <args>, так и просто <args> без команды
+        string? normalizedText = null;
         if (messageText.StartsWith("/clip"))
+            normalizedText = messageText;
+        else if (messageText.StartsWith("http://") || messageText.StartsWith("https://"))
+            normalizedText = "/clip " + messageText;
+
+        if (normalizedText is not null)
         {
-            if (!TryParseClipCommand(messageText, out var rssUrl, out var episodeNumber, out var start, out var end, out var parseError))
+            if (!TryParseClipCommand(normalizedText, out var rssUrl, out var episodeNumber, out var start, out var end, out var parseError))
             {
                 await botClient.SendMessage(chatId, $"Неверный формат запроса: {parseError}\n\n{UsageExample}", cancellationToken: cancellationToken);
                 return;
