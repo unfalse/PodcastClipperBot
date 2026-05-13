@@ -10,7 +10,12 @@ public class FfmpegAudioEditor : IAudioEditor
         // Указываем путь к папке, где лежат скачанные исполняемые файлы ffmpeg.exe
         // Для собеседования можно упомянуть, что в реальном (Production) коде 
         // этот путь лучше брать из конфигурации (appsettings.json), используя IConfiguration.
-        FFmpeg.SetExecutablesPath(@"C:\ffmpeg\bin");
+        // Если мы разрабатываем на Windows, указываем путь.
+        // На Linux (в Docker) ffmpeg будет в системном PATH, ничего указывать не нужно.
+        if (OperatingSystem.IsWindows())
+        {
+            FFmpeg.SetExecutablesPath(@"C:\ffmpeg\bin");
+        }
     }
 
     public async Task<string> TrimAudioAsync(string inputPath, string outputPath, TimeSpan startTime, TimeSpan endTime)
