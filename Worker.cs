@@ -24,7 +24,7 @@ public class Worker : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var token = _configuration["TelegramBotToken"];
+        var token = _configuration["TelegramBotToken"]!;
         var botClient = new TelegramBotClient(token);
 
         var receiverOptions = new ReceiverOptions
@@ -48,6 +48,12 @@ public class Worker : BackgroundService
         }
     }
 
+    private const string UsageExample =
+        "Формат команды:\n" +
+        "/clip <ссылка на RSS> <номер эпизода> <начало> <конец>\n\n" +
+        "Пример:\n" +
+        "/clip https://example.com/feed.xml 5 00:10:00 00:15:00";
+
     private async Task HandleUpdateAsync(ITelegramBotClient botClient, Update update, CancellationToken cancellationToken)
     {
         // Нас интересуют только текстовые сообщения
@@ -56,20 +62,25 @@ public class Worker : BackgroundService
 
         var chatId = message.Chat.Id;
 
-        // Ожидаем команду формата: /clip https://rss.com/feed.xml 5 00:10:00 00:15:00
+        // Принимаем как /clip <args>, так и просто <args> без команды
+        string? normalizedText = null;
         if (messageText.StartsWith("/clip"))
+            normalizedText = messageText;
+        else if (messageText.StartsWith("http://") || messageText.StartsWith("https://"))
+            normalizedText = "/clip " + messageText;
+
+        if (normalizedText is not null)
         {
+            if (!TryParseClipCommand(normalizedText, out var rssUrl, out var episodeNumber, out var start, out var end, out var parseError))
+            {
+                await botClient.SendMessage(chatId, $"Неверный формат запроса: {parseError}\n\n{UsageExample}", cancellationToken: cancellationToken);
+                return;
+            }
+
             await botClient.SendMessage(chatId, "Принято в работу. Скачиваю и обрабатываю...", cancellationToken: cancellationToken);
 
             try
             {
-                // Парсим аргументы (для продакшена тут нужна нормальная валидация)
-                var parts = messageText.Split(' ');
-                var rssUrl = parts[1];
-                var episodeNumber = int.Parse(parts[2]);
-                var start = TimeSpan.Parse(parts[3]);
-                var end = TimeSpan.Parse(parts[4]);
-
                 // ВАЖНО: Создаем Scope (область видимости) для обработки одного сообщения
                 using var scope = _serviceProvider.CreateScope();
                 var clippingService = scope.ServiceProvider.GetRequiredService<PodcastClippingService>();
@@ -96,6 +107,57 @@ public class Worker : BackgroundService
                 await botClient.SendMessage(chatId, $"Произошла ошибка: {ex.Message}", cancellationToken: cancellationToken);
             }
         }
+    }
+
+    private static bool TryParseClipCommand(
+        string messageText,
+        out string rssUrl,
+        out int episodeNumber,
+        out TimeSpan start,
+        out TimeSpan end,
+        out string error)
+    {
+        rssUrl = string.Empty;
+        episodeNumber = 0;
+        start = TimeSpan.Zero;
+        end = TimeSpan.Zero;
+        error = string.Empty;
+
+        var parts = messageText.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+        if (parts.Length != 5)
+        {
+            error = $"ожидается 4 аргумента, получено {parts.Length - 1}.";
+            return false;
+        }
+
+        rssUrl = parts[1];
+
+        if (!int.TryParse(parts[2], out episodeNumber) || episodeNumber < 1)
+        {
+            error = $"номер эпизода должен быть целым положительным числом, получено \"{parts[2]}\".";
+            return false;
+        }
+
+        if (!TimeSpan.TryParse(parts[3], out start))
+        {
+            error = $"неверный формат времени начала \"{parts[3]}\". Используйте ЧЧ:ММ:СС.";
+            return false;
+        }
+
+        if (!TimeSpan.TryParse(parts[4], out end))
+        {
+            error = $"неверный формат времени конца \"{parts[4]}\". Используйте ЧЧ:ММ:СС.";
+            return false;
+        }
+
+        if (end <= start)
+        {
+            error = $"время конца ({parts[4]}) должно быть больше времени начала ({parts[3]}).";
+            return false;
+        }
+
+        return true;
     }
 
     private Task HandlePollingErrorAsync(ITelegramBotClient botClient, Exception exception, CancellationToken cancellationToken)
