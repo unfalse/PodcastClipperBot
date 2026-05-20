@@ -363,3 +363,9 @@ MigrationBackup/
 FodyWeavers.xsd
 
 appsettings.json
+
+# Node.js build output
+dist/
+
+# Environment variables
+.env

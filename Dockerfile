@@ -1,30 +1,28 @@
-﻿# Этап 1: Сборка приложения
-# Используем тяжелый SDK-образ со всеми инструментами сборки
-FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
-WORKDIR /src
-
-# Копируем файл проекта и восстанавливаем зависимости (nuget)
-# Это делается отдельным шагом для кэширования слоев Docker
-COPY ["PodcastClipperBot.csproj", "./"]
-RUN dotnet restore "./PodcastClipperBot.csproj"
-
-# Копируем остальной код и собираем релизную версию
-COPY . .
-RUN dotnet publish "PodcastClipperBot.csproj" -c Release -o /app/publish /p:UseAppHost=false
-
-# Этап 2: Создание финального образа для работы (Runtime)
-# Используем легкий образ только со средой выполнения
-FROM mcr.microsoft.com/dotnet/runtime:8.0 AS final
+# Этап 1: Сборка — компилируем TypeScript в JavaScript
+FROM node:20-alpine AS build
 WORKDIR /app
 
-# САМАЯ ВАЖНАЯ СТРОЧКА ДЛЯ ТВОЕГО БОТА: 
-# Обновляем пакеты Linux-контейнера и устанавливаем ffmpeg
-RUN apt-get update \
-    && apt-get install -y ffmpeg \
-    && rm -rf /var/lib/apt/lists/* # Очищаем кэш apt, чтобы уменьшить вес образа
+# Копируем манифесты и устанавливаем все зависимости (включая dev)
+COPY package*.json ./
+RUN npm ci
 
-# Копируем собранное приложение из первого этапа
-COPY --from=build /app/publish .
+# Копируем исходники и собираем проект
+COPY tsconfig.json ./
+COPY src ./src
+RUN npm run build
 
-# Запускаем нашего Worker-а
-ENTRYPOINT ["dotnet", "PodcastClipperBot.dll"]
+# Этап 2: Финальный образ — только то, что нужно для работы
+FROM node:20-alpine AS final
+WORKDIR /app
+
+# Устанавливаем ffmpeg и чистим кэш apk
+RUN apk add --no-cache ffmpeg
+
+# Устанавливаем только продакшн-зависимости
+COPY package*.json ./
+RUN npm ci --omit=dev
+
+# Копируем скомпилированный JS из этапа сборки
+COPY --from=build /app/dist ./dist
+
+ENTRYPOINT ["node", "dist/index.js"]
