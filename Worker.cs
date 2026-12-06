@@ -65,9 +65,11 @@ public class Worker : BackgroundService
 
     private const string UsageExample =
         "Формат команды:\n" +
-        "/clip <ссылка на RSS> <номер эпизода> <начало> <конец>\n\n" +
-        "Пример:\n" +
-        "/clip https://example.com/feed.xml 5 00:10:00 00:15:00";
+        "/clip <ссылка> <номер эпизода> <начало> <конец>\n" +
+        "или /clip <ссылка> <начало> <конец> — если ссылка уже указывает на выпуск\n\n" +
+        "Примеры:\n" +
+        "/clip https://example.com/feed.xml 5 00:10:00 00:15:00\n" +
+        "/clip https://podcastaddict.com/tosibosi-podcast/episode/229191037 00:10:00 00:15:00";
 
     private async Task HandleUpdateAsync(ITelegramBotClient botClient, Update update, CancellationToken cancellationToken)
     {
@@ -103,9 +105,11 @@ public class Worker : BackgroundService
                 // Вызываем наше ядро
                 var resultFilePath = await clippingService.ProcessClipAsync(rssUrl, episodeNumber, start, end);
 
-                // Отправляем готовый файл пользователю
+                // Отправляем готовый файл пользователю.
+                // Имя: с номером выпуска для RSS; просто "clip.mp3" — когда номер не указан.
                 await using var fileStream = new FileStream(resultFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                var inputFile = InputFile.FromStream(fileStream, $"Episode_{episodeNumber}_clip.mp3");
+                var fileName = episodeNumber is null ? "clip.mp3" : $"Episode_{episodeNumber}_clip.mp3";
+                var inputFile = InputFile.FromStream(fileStream, fileName);
 
                 await botClient.SendAudio(
                     chatId: chatId,
@@ -127,48 +131,65 @@ public class Worker : BackgroundService
     private static bool TryParseClipCommand(
         string messageText,
         out string rssUrl,
-        out int episodeNumber,
+        out int? episodeNumber,
         out TimeSpan start,
         out TimeSpan end,
         out string error)
     {
         rssUrl = string.Empty;
-        episodeNumber = 0;
+        episodeNumber = null;
         start = TimeSpan.Zero;
         end = TimeSpan.Zero;
         error = string.Empty;
 
         var parts = messageText.Split(' ', StringSplitOptions.RemoveEmptyEntries);
 
-        if (parts.Length != 5)
+        // Две равноправные формы команды:
+        //   /clip <ссылка> <номер эпизода> <начало> <конец> — ссылка на подкаст/ленту целиком
+        //   /clip <ссылка> <начало> <конец>                 — ссылка уже указывает на конкретный выпуск.
+        // Знание о том, нужна ли ссылке нумерация эпизодов, живет в парсерах, а не здесь:
+        // Worker просто допускает оба варианта, а парсер по ссылке сам решит и при
+        // необходимости вернет понятную ошибку (как RssPodcastParser для ленты без номера).
+        int timeStartIndex;
+        if (parts.Length == 5)
         {
-            error = $"ожидается 4 аргумента, получено {parts.Length - 1}.";
+            rssUrl = parts[1];
+
+            if (!int.TryParse(parts[2], out var episode) || episode < 0)
+            {
+                error = $"номер эпизода должен быть целым неотрицательным числом, получено \"{parts[2]}\".";
+                return false;
+            }
+
+            episodeNumber = episode;
+            timeStartIndex = 3;
+        }
+        else if (parts.Length == 4)
+        {
+            rssUrl = parts[1];
+            timeStartIndex = 2;
+        }
+        else
+        {
+            error = $"ожидается 3 или 4 аргумента, получено {parts.Length - 1}.";
             return false;
         }
 
-        rssUrl = parts[1];
-
-        if (!int.TryParse(parts[2], out episodeNumber) || episodeNumber < 1)
+        if (!TimeSpan.TryParse(parts[timeStartIndex], out start))
         {
-            error = $"номер эпизода должен быть целым положительным числом, получено \"{parts[2]}\".";
+            error = $"неверный формат времени начала \"{parts[timeStartIndex]}\". Используйте ЧЧ:ММ:СС.";
             return false;
         }
 
-        if (!TimeSpan.TryParse(parts[3], out start))
+        if (!TimeSpan.TryParse(parts[timeStartIndex + 1], out end))
         {
-            error = $"неверный формат времени начала \"{parts[3]}\". Используйте ЧЧ:ММ:СС.";
-            return false;
-        }
-
-        if (!TimeSpan.TryParse(parts[4], out end))
-        {
-            error = $"неверный формат времени конца \"{parts[4]}\". Используйте ЧЧ:ММ:СС.";
+            error = $"неверный формат времени конца \"{parts[timeStartIndex + 1]}\". Используйте ЧЧ:ММ:СС.";
             return false;
         }
 
         if (end <= start)
         {
-            error = $"время конца ({parts[4]}) должно быть больше времени начала ({parts[3]}).";
+            error = $"время конца ({parts[timeStartIndex + 1]}) должно быть больше времени начала ({parts[timeStartIndex]}).";
             return false;
         }
 

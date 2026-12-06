@@ -10,7 +10,12 @@ builder.Services.AddHttpClient();
 // 2. Регистрируем наш парсер
 // Используем AddTransient, так как сервис не хранит внутри себя никакого состояния (state)
 // и его дешево создавать заново для каждой операции.
-builder.Services.AddTransient<IPodcastParser, RssPodcastParser>();
+// Парсеры подкастов: каждый регистрируем как конкретный тип,
+// а IPodcastParser отдаем "роутеру", который выбирает парсер по форме ссылки
+// (RSS-лента или страница эпизода Podcast Addict).
+builder.Services.AddTransient<RssPodcastParser>();
+builder.Services.AddTransient<PodcastAddictParser>();
+builder.Services.AddTransient<IPodcastParser, PodcastParserResolver>();
 builder.Services.AddTransient<IAudioDownloader, AudioDownloader>();
 builder.Services.AddTransient<IAudioEditor, FfmpegAudioEditor>();
 builder.Services.AddTransient<PodcastClippingService>();
