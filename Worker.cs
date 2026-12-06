@@ -1,8 +1,9 @@
-﻿using Telegram.Bot;
+﻿using PodcastClipperBot.Services;
+using System.Net;
+using Telegram.Bot;
 using Telegram.Bot.Polling;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
-using PodcastClipperBot.Services;
 
 namespace PodcastClipperBot;
 
@@ -25,7 +26,21 @@ public class Worker : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var token = _configuration["TelegramBotToken"]!;
-        var botClient = new TelegramBotClient(token);
+
+        // Прокси для доступа к Telegram (например, "http://127.0.0.1:20171").
+        // Если настройка TelegramProxy не задана, подключение идёт напрямую.
+        HttpClient? httpClient = null;
+        var proxyUrl = _configuration["TelegramProxy"];
+        if (!string.IsNullOrWhiteSpace(proxyUrl))
+        {
+            var handler = new HttpClientHandler { Proxy = new WebProxy(proxyUrl), UseProxy = true };
+            httpClient = new HttpClient(handler);
+            _logger.LogInformation("Подключение к Telegram через прокси {ProxyUrl}", proxyUrl);
+        }
+
+        var botClient = httpClient is null
+                    ? new TelegramBotClient(token)
+                    : new TelegramBotClient(token, httpClient);
 
         var receiverOptions = new ReceiverOptions
         {
