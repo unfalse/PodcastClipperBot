@@ -19,7 +19,7 @@ public class PodcastClippingService
         _editor = editor;
     }
 
-    public async Task<string> ProcessClipAsync(string rssUrl, int episodeNumber, TimeSpan start, TimeSpan end)
+    public async Task<string> ProcessClipAsync(string rssUrl, int? episodeNumber, TimeSpan start, TimeSpan end)
     {
         // Генерируем пути для временных файлов во временной папке ОС
         string tempInputPath = Path.GetTempFileName();

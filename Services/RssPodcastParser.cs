@@ -12,8 +12,16 @@ namespace PodcastClipperBot.Services
         {
             _httpClientFactory = httpClientFactory;
         }
-        async Task<string> IPodcastParser.GetEpisodeUrlAsync(string rssUrl, int episodeNumber)
+        async Task<string> IPodcastParser.GetEpisodeUrlAsync(string rssUrl, int? episodeNumber)
         {
+            // Для RSS-ленты номер эпизода обязателен: только он определяет, какой выпуск брать.
+            // Если номер не указан, значит команда была в формате «ссылка уже на конкретный выпуск» —
+            // лента так не умеет, честно объясняем это пользователю.
+            if (episodeNumber is null)
+                throw new InvalidOperationException(
+                    "Для RSS-ленты нужно указать номер эпизода. " +
+                    "Формат: /clip <ссылка> <номер_эпизода> <начало> <конец>");
+
             // 1. Создаем клиента и скачиваем XML асинхронно
             var client = _httpClientFactory.CreateClient();
 
@@ -28,17 +36,17 @@ namespace PodcastClipperBot.Services
 
             // 3. Ищем <item>, у которого <itunes:episode> совпадает с нашим номером
             var episodeItem = document.Descendants("item")
-                .FirstOrDefault(x => x.Element(itunes + "episode")?.Value == episodeNumber.ToString());
+                .FirstOrDefault(x => x.Element(itunes + "episode")?.Value == episodeNumber.Value.ToString());
 
             // Если тега <itunes:episode> нет, можно сделать фолбэк на поиск номера в <title>
             if (episodeItem == null)
             {
                 episodeItem = document.Descendants("item")
-                    .FirstOrDefault(x => x.Element("title")?.Value.Contains(episodeNumber.ToString()) == true);
+                    .FirstOrDefault(x => x.Element("title")?.Value.Contains(episodeNumber.Value.ToString()) == true);
             }
 
             if (episodeItem == null)
-                throw new Exception($"Эпизод под номером {episodeNumber} не найден в RSS-ленте.");
+                throw new Exception($"Эпизод под номером {episodeNumber.Value} не найден в RSS-ленте.");
 
             // 4. Достаем ссылку на аудиофайл из тега <enclosure url="..." />
             var enclosure = episodeItem.Element("enclosure");

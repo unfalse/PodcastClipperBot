@@ -9,6 +9,9 @@
       # Переопределяем настройку из appsettings.json
       # Укажи здесь свой токен
       - TelegramBotToken=${TELEGRAM_BOT_TOKEN}
+      # HTTP-прокси для парсера Podcast Addict (значение берётся из .env, переменная PODCAST_PROXY).
+      # Не задан или пуст — парсер ходит напрямую.
+      - PodcastProxy=${PODCAST_PROXY}
       # Прокси v2rayA на хосте. Чтобы подключаться напрямую, задайте TELEGRAM_PROXY пустым
       - TelegramProxy=${TELEGRAM_PROXY}
     # Сеть хоста: прокси v2rayA слушает только 127.0.0.1, из обычной сети контеайнера он недоступен

@@ -15,6 +15,10 @@ public class AudioDownloader : IAudioDownloader
     {
         var client = _httpClientFactory.CreateClient();
 
+        // Выпуски бывают по 200-300 МБ: дефолтных 100 секунд HttpClient.Timeout
+        // на медленном канале может не хватить, поэтому ставим щедрый лимит.
+        client.Timeout = TimeSpan.FromMinutes(15);
+
         // СЕКРЕТНОЕ ОРУЖИЕ ДЛЯ СОБЕСЕДОВАНИЯ: HttpCompletionOption.ResponseHeadersRead
         // Мы говорим HttpClient не пытаться загрузить весь 100-мегабайтный файл в оперативную память (RAM) сразу,
         // а вернуть управление, как только будут прочитаны заголовки ответа.
