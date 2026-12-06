@@ -4,12 +4,16 @@
       context: .
       dockerfile: Dockerfile
     container_name: podcast_clipper_bot
-    restart: unless-stopped # Бот будет сам подниматься при перезагрузке ThinkPad
+    restart: unless-stopped # Бот будет сам подниматься при перезагрузке пк
     environment:
       # Переопределяем настройку из appsettings.json
       # Укажи здесь свой токен
       - TelegramBotToken=${TELEGRAM_BOT_TOKEN}
-    # Опционально: ограничиваем ресурсы, чтобы FFmpeg не съел всю память ThinkPad
+      # Прокси v2rayA на хосте. Чтобы подключаться напрямую, задайте TELEGRAM_PROXY пустым
+      - TelegramProxy=${TELEGRAM_PROXY}
+    # Сеть хоста: прокси v2rayA слушает только 127.0.0.1, из обычной сети контеайнера он недоступен
+    network_mode: host
+    # Опционально: ограничиваем ресурсы, чтобы FFmpeg не съел всю память пк
     deploy:
       resources:
         limits:
