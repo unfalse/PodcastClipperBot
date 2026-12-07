@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Text.RegularExpressions;
@@ -36,10 +37,13 @@ public class PodcastAddictParser : IPodcastParser
     private const string FallbackAudioUrlPattern = @"https?://[^""'\s<>]+\.(?:mp3|m4a|aac)";
 
     // PodcastAddict (через Cloudflare) отдаёт 403/404 не-браузерным клиентам,
-    // поэтому представляемся обычным Chrome. Проверено экспериментально:
-    // .NET 8 в Linux-контейнере с этим UA проходит без челленджа.
+    // поэтому представляемся обычным Chrome.
     private const string UserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    // Таймаут на загрузку HTML-страницы: страница маленькая, а при недоступном
+    // прокси хотим быстро перейти к следующей стратегии (curl), а не ждать 100 секунд.
+    private static readonly TimeSpan FetchTimeout = TimeSpan.FromSeconds(30);
 
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IConfiguration _configuration;
@@ -70,51 +74,134 @@ public class PodcastAddictParser : IPodcastParser
                 "Ожидается формат: https://podcastaddict.com/{подкаст}/episode/{id}");
         }
 
-        // 1. Скачиваем HTML страницы эпизода
-        using var client = CreateHttpClient();
+        // 1. Скачиваем HTML страницы эпизода (со стратегиями обхода Cloudflare — см. FetchHtmlAsync)
+        var html = await FetchHtmlAsync(rssUrl);
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, rssUrl);
-        request.Headers.UserAgent.ParseAdd(UserAgent);
+        if (string.IsNullOrWhiteSpace(html))
+            throw new Exception("Страница podcastaddict.com вернула пустой ответ.");
 
-        HttpResponseMessage response;
+        // 2. Ищем прямую ссылку на аудиофайл по цепочке шаблонов (от надежного к простому)
+        foreach (var pattern in AudioUrlPatterns)
+        {
+            var audioUrl = pattern.Match(html).Groups["url"].Value;
+            if (!string.IsNullOrWhiteSpace(audioUrl))
+                return NormalizeAudioUrl(audioUrl);
+        }
+
+        // 3. Последняя надежда: любая ссылка на аудиофайл в тексте страницы
+        var fallback = Regex.Match(html, FallbackAudioUrlPattern, RegexOptions.IgnoreCase);
+        if (fallback.Success)
+            return NormalizeAudioUrl(fallback.Value);
+
+        throw new Exception("В HTML страницы podcastaddict.com не удалось найти ссылку на аудиофайл.");
+    }
+
+    /// <summary>
+    /// Скачивает HTML страницы эпизода. Cloudflare на podcastaddict.com фильтрует клиентов
+    /// по TLS-отпечатку (ClientHello), и «проходимость» зависит от конкретного выхода в сеть:
+    /// на одних прокси пускает HttpClient, на других — только curl (и наоборот).
+    /// Поэтому пробуем по очереди две стратегии:
+    ///   1) HttpClient (через PodcastProxy, если задан);
+    ///   2) при 403/429 (Cloudflare-challenge) или сетевой ошибке — системный curl
+    ///      с тем же прокси и User-Agent.
+    /// </summary>
+    private async Task<string> FetchHtmlAsync(string rssUrl)
+    {
+        var proxyUrl = _configuration["PodcastProxy"];
+
+        // --- Стратегия 1: HttpClient ---
         try
         {
-            response = await client.SendAsync(request);
-        }
-        catch (HttpRequestException ex)
-        {
-            throw new Exception(
-                $"Не удалось открыть страницу podcastaddict.com: {ex.Message}. " +
-                "Если задана настройка PodcastProxy — проверьте, что прокси запущен и доступен.", ex);
-        }
+            using var client = CreateHttpClient();
+            using var request = new HttpRequestMessage(HttpMethod.Get, rssUrl);
+            request.Headers.UserAgent.ParseAdd(UserAgent);
 
-        using (response)
-        {
-            if (!response.IsSuccessStatusCode)
+            using var response = await client.SendAsync(request);
+            if (response.IsSuccessStatusCode)
+                return await response.Content.ReadAsStringAsync();
+
+            // 403/429 — Cloudflare-challenge по TLS-отпечатку: пробуем curl.
+            // Любой другой код (404 и т.п.) повторять бессмысленно — сразу ошибка.
+            if (response.StatusCode is not (HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests))
             {
                 throw new Exception(
                     $"Не удалось скачать страницу podcastaddict.com: HTTP {(int)response.StatusCode} ({response.StatusCode}).");
             }
+        }
+        catch (HttpRequestException)
+        {
+            // Сеть или прокси не дали HttpClient-у — тоже пробуем curl (вдруг он ходит иначе).
+        }
 
-            var html = await response.Content.ReadAsStringAsync();
+        // --- Стратегия 2: системный curl ---
+        var html = await TryFetchHtmlViaCurlAsync(rssUrl, proxyUrl);
+        if (!string.IsNullOrWhiteSpace(html))
+            return html;
 
-            if (string.IsNullOrWhiteSpace(html))
-                throw new Exception("Страница podcastaddict.com вернула пустой ответ.");
+        throw new Exception(
+            "Не удалось скачать страницу podcastaddict.com: Cloudflare не пропустил ни HttpClient, ни curl. " +
+            "Если задана настройка PodcastProxy — проверьте, что прокси запущен и доступен.");
+    }
 
-            // 2. Ищем прямую ссылку на аудиофайл по цепочке шаблонов (от надежного к простому)
-            foreach (var pattern in AudioUrlPatterns)
+    /// <summary>
+    /// GET через системный curl с браузерным User-Agent. Возвращает HTML или null,
+    /// если curl не установлен, не уложился в таймаут или получил challenge-страницу.
+    /// </summary>
+    private static async Task<string?> TryFetchHtmlViaCurlAsync(string rssUrl, string? proxyUrl)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
             {
-                var audioUrl = pattern.Match(html).Groups["url"].Value;
-                if (!string.IsNullOrWhiteSpace(audioUrl))
-                    return NormalizeAudioUrl(audioUrl);
+                FileName = "curl",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            psi.ArgumentList.Add("-sSL");
+            psi.ArgumentList.Add("--compressed");
+            psi.ArgumentList.Add("--max-time");
+            psi.ArgumentList.Add("30");
+            psi.ArgumentList.Add("-A");
+            psi.ArgumentList.Add(UserAgent);
+            if (!string.IsNullOrWhiteSpace(proxyUrl))
+            {
+                psi.ArgumentList.Add("--proxy");
+                psi.ArgumentList.Add(proxyUrl);
+            }
+            psi.ArgumentList.Add(rssUrl);
+
+            using var process = Process.Start(psi);
+            if (process is null)
+                return null;
+
+            // Читаем оба потока асинхронно до ожидания выхода, иначе curl может зависнуть на полном буфере.
+            var stdoutTask = process.StandardOutput.ReadToEndAsync();
+            var stderrTask = process.StandardError.ReadToEndAsync();
+
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+            try
+            {
+                await process.WaitForExitAsync(timeoutCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                process.Kill();
+                return null;
             }
 
-            // 3. Последняя надежда: любая ссылка на аудиофайл в тексте страницы
-            var fallback = Regex.Match(html, FallbackAudioUrlPattern, RegexOptions.IgnoreCase);
-            if (fallback.Success)
-                return NormalizeAudioUrl(fallback.Value);
+            var html = await stdoutTask;
 
-            throw new Exception("В HTML страницы podcastaddict.com не удалось найти ссылку на аудиофайл.");
+            // Пустой ответ или страница Cloudflare-challenge — считаем, что curl не прошел.
+            if (string.IsNullOrWhiteSpace(html) || html.Contains("challenges.cloudflare.com"))
+                return null;
+
+            return html;
+        }
+        catch
+        {
+            // curl не установлен или недоступен — фолбэка нет, это допустимая ситуация.
+            return null;
         }
     }
 
@@ -126,13 +213,15 @@ public class PodcastAddictParser : IPodcastParser
     private HttpClient CreateHttpClient()
     {
         var proxyUrl = _configuration["PodcastProxy"];
-        if (!string.IsNullOrWhiteSpace(proxyUrl))
-        {
-            var handler = new HttpClientHandler { Proxy = new WebProxy(proxyUrl), UseProxy = true };
-            return new HttpClient(handler);
-        }
+        HttpClient client = string.IsNullOrWhiteSpace(proxyUrl)
+            ? _httpClientFactory.CreateClient()
+            : new HttpClient(new HttpClientHandler { Proxy = new WebProxy(proxyUrl), UseProxy = true });
 
-        return _httpClientFactory.CreateClient();
+        // Страница маленькая — долгое ожидание здесь не имеет смысла:
+        // при проблемах быстрее перейдем к запасной стратегии (curl).
+        client.Timeout = FetchTimeout;
+
+        return client;
     }
 
     /// <summary>
