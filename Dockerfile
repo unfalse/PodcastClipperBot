@@ -18,9 +18,11 @@ FROM mcr.microsoft.com/dotnet/runtime:8.0 AS final
 WORKDIR /app
 
 # САМАЯ ВАЖНАЯ СТРОЧКА ДЛЯ ТВОЕГО БОТА: 
-# Обновляем пакеты Linux-контейнера и устанавливаем ffmpeg
+# Обновляем пакеты Linux-контейнера и устанавливаем ffmpeg и curl.
+# ffmpeg — обрезка аудио, curl — запасная стратегия загрузки страниц
+# (Cloudflare на podcastaddict.com пускает разные TLS-клиенты по-разному).
 RUN apt-get update \
-    && apt-get install -y ffmpeg \
+    && apt-get install -y ffmpeg curl \
     && rm -rf /var/lib/apt/lists/* # Очищаем кэш apt, чтобы уменьшить вес образа
 
 # Копируем собранное приложение из первого этапа
