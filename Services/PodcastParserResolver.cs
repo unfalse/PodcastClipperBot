@@ -4,7 +4,8 @@ namespace PodcastClipperBot.Services;
 
 /// <summary>
 /// Роутер парсеров: выбирает реализацию IPodcastParser по форме ссылки.
-/// Ссылки podcastaddict.com/{подкаст}/episode/{id} уходят в PodcastAddictParser,
+/// Страницы эпизодов Podcast Addict (podcastaddict.com/{подкаст}/episode/{id}
+/// или короткие podcastaddict.com/episode/{id}) уходят в PodcastAddictParser,
 /// всё остальное считается RSS-лентой и обрабатывается RssPodcastParser (как раньше).
 /// </summary>
 public class PodcastParserResolver : IPodcastParser

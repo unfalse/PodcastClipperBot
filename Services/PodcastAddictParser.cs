@@ -3,19 +3,22 @@ using System.Net;
 using System.Net.Http;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 using PodcastClipperBot.Interfaces;
 
 namespace PodcastClipperBot.Services;
 
 /// <summary>
-/// Парсер для ссылок вида https://podcastaddict.com/{подкаст}/episode/{id}.
+/// Парсер для страниц эпизодов Podcast Addict — ссылок вида
+/// https://podcastaddict.com/{подкаст}/episode/{id} или коротких https://podcastaddict.com/episode/{id}.
 /// Скачивает HTML страницы эпизода и возвращает прямой адрес аудиофайла.
 /// </summary>
 public class PodcastAddictParser : IPodcastParser
 {
-    // Формат ссылки: https://podcastaddict.com/<любое слово или цифры>/episode/<любое слово или цифры>
+    // Обе формы ссылок на эпизод: с слагом подкаста и без него.
+    // Слаг — необязательный сегмент: https://podcastaddict.com/[{подкаст}/]episode/{id}
     private static readonly Regex UrlPattern = new(
-        @"^https?://(?:www\.)?podcastaddict\.com/[^/\s]+/episode/[^/\s]+/?$",
+        @"^https?://(?:www\.)?podcastaddict\.com/(?:[^/\s]+/)?episode/[^/\s]+/?$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     // Ссылка на аудио встречается в HTML страницы несколько раз:
@@ -41,23 +44,29 @@ public class PodcastAddictParser : IPodcastParser
     private const string UserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-    // Таймаут на загрузку HTML-страницы: страница маленькая, а при недоступном
-    // прокси хотим быстро перейти к следующей стратегии (curl), а не ждать 100 секунд.
-    private static readonly TimeSpan FetchTimeout = TimeSpan.FromSeconds(30);
+    // Таймаут на загрузку HTML-страницы: страница маленькая и обычно грузится за пару секунд,
+    // а при неработающем прокси или блокировке хотим быстро перейти к запасной стратегии (curl),
+    // а не держать пользователя в ожидании.
+    private static readonly TimeSpan FetchTimeout = TimeSpan.FromSeconds(15);
 
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IConfiguration _configuration;
+    private readonly ILogger<PodcastAddictParser> _logger;
 
     // Внедряем фабрику через конструктор (как и в RssPodcastParser)
-    public PodcastAddictParser(IHttpClientFactory httpClientFactory, IConfiguration configuration)
+    public PodcastAddictParser(
+        IHttpClientFactory httpClientFactory,
+        IConfiguration configuration,
+        ILogger<PodcastAddictParser> logger)
     {
         _httpClientFactory = httpClientFactory;
         _configuration = configuration;
+        _logger = logger;
     }
 
     /// <summary>
     /// Возвращает true, если ссылка — страница эпизода на podcastaddict.com
-    /// (формат https://podcastaddict.com/{подкаст}/episode/{id}).
+    /// (формат https://podcastaddict.com/{подкаст}/episode/{id} или https://podcastaddict.com/episode/{id}).
     /// Используется PodcastParserResolver-ом для выбора парсера.
     /// </summary>
     public static bool CanHandleUrl(string url)
@@ -71,7 +80,7 @@ public class PodcastAddictParser : IPodcastParser
         {
             throw new InvalidOperationException(
                 $"PodcastAddictParser не умеет обрабатывать ссылку '{rssUrl}'. " +
-                "Ожидается формат: https://podcastaddict.com/{подкаст}/episode/{id}");
+                "Ожидается страница эпизода: https://podcastaddict.com/episode/{id}");
         }
 
         // 1. Скачиваем HTML страницы эпизода (со стратегиями обхода Cloudflare — см. FetchHtmlAsync)
@@ -102,7 +111,7 @@ public class PodcastAddictParser : IPodcastParser
     /// на одних прокси пускает HttpClient, на других — только curl (и наоборот).
     /// Поэтому пробуем по очереди две стратегии:
     ///   1) HttpClient (через PodcastProxy, если задан);
-    ///   2) при 403/429 (Cloudflare-challenge) или сетевой ошибке — системный curl
+    ///   2) при 403/429 (Cloudflare-challenge), сетевой ошибке или таймауте — системный curl
     ///      с тем же прокси и User-Agent.
     /// </summary>
     private async Task<string> FetchHtmlAsync(string rssUrl)
@@ -110,6 +119,7 @@ public class PodcastAddictParser : IPodcastParser
         var proxyUrl = _configuration["PodcastProxy"];
 
         // --- Стратегия 1: HttpClient ---
+        string httpClientFailure;
         try
         {
             using var client = CreateHttpClient();
@@ -127,20 +137,34 @@ public class PodcastAddictParser : IPodcastParser
                 throw new Exception(
                     $"Не удалось скачать страницу podcastaddict.com: HTTP {(int)response.StatusCode} ({response.StatusCode}).");
             }
+
+            httpClientFailure = $"HTTP {(int)response.StatusCode} ({response.StatusCode})";
         }
-        catch (HttpRequestException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
         {
-            // Сеть или прокси не дали HttpClient-у — тоже пробуем curl (вдруг он ходит иначе).
+            // Сеть, прокси или таймаут не дали HttpClient-у получить ответ —
+            // тоже пробуем curl (он ходит иначе и может пройти).
+            // Таймаут HttpClient выбрасывает именно TaskCanceledException, поэтому его ловим отдельно
+            // от HttpRequestException — иначе он пролетит мимо запасной стратегии.
+            httpClientFailure = ex is TaskCanceledException ? "превышено время ожидания ответа" : ex.Message;
         }
+
+        _logger.LogWarning(
+            "HttpClient не смог скачать страницу podcastaddict.com ({Failure}); пробуем запасную стратегию — curl",
+            httpClientFailure);
 
         // --- Стратегия 2: системный curl ---
         var html = await TryFetchHtmlViaCurlAsync(rssUrl, proxyUrl);
         if (!string.IsNullOrWhiteSpace(html))
+        {
+            _logger.LogInformation("Страница podcastaddict.com получена через curl.");
             return html;
+        }
 
         throw new Exception(
-            "Не удалось скачать страницу podcastaddict.com: Cloudflare не пропустил ни HttpClient, ни curl. " +
-            "Если задана настройка PodcastProxy — проверьте, что прокси запущен и доступен.");
+            "Не удалось скачать страницу podcastaddict.com: не получилось ни через HttpClient " +
+            $"({httpClientFailure}), ни через curl. " +
+            "Проверьте, что прокси из настройки PodcastProxy запущен и работает, и повторите попытку.");
     }
 
     /// <summary>
@@ -161,7 +185,7 @@ public class PodcastAddictParser : IPodcastParser
             psi.ArgumentList.Add("-sSL");
             psi.ArgumentList.Add("--compressed");
             psi.ArgumentList.Add("--max-time");
-            psi.ArgumentList.Add("30");
+            psi.ArgumentList.Add("20");
             psi.ArgumentList.Add("-A");
             psi.ArgumentList.Add(UserAgent);
             if (!string.IsNullOrWhiteSpace(proxyUrl))
@@ -179,7 +203,7 @@ public class PodcastAddictParser : IPodcastParser
             var stdoutTask = process.StandardOutput.ReadToEndAsync();
             var stderrTask = process.StandardError.ReadToEndAsync();
 
-            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
             try
             {
                 await process.WaitForExitAsync(timeoutCts.Token);
@@ -210,19 +234,10 @@ public class PodcastAddictParser : IPodcastParser
     /// (например, HTTP-прокси, адрес которого передан через PODCAST_PROXY),
     /// ходим через него: podcastaddict.com напрямую доступен не из всех сетей.
     /// </summary>
+    // Страница маленькая — долгое ожидание здесь не имеет смысла:
+    // при проблемах быстрее перейдем к запасной стратегии (curl).
     private HttpClient CreateHttpClient()
-    {
-        var proxyUrl = _configuration["PodcastProxy"];
-        HttpClient client = string.IsNullOrWhiteSpace(proxyUrl)
-            ? _httpClientFactory.CreateClient()
-            : new HttpClient(new HttpClientHandler { Proxy = new WebProxy(proxyUrl), UseProxy = true });
-
-        // Страница маленькая — долгое ожидание здесь не имеет смысла:
-        // при проблемах быстрее перейдем к запасной стратегии (curl).
-        client.Timeout = FetchTimeout;
-
-        return client;
-    }
+        => OutgoingHttpClient.Create(_httpClientFactory, _configuration["PodcastProxy"], FetchTimeout);
 
     /// <summary>
     /// Страница Podcast Addict отдаёт ссылки хостинга mave.digital через api.mave.digital,
