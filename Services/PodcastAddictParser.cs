@@ -94,13 +94,13 @@ public class PodcastAddictParser : IPodcastParser
         {
             var audioUrl = pattern.Match(html).Groups["url"].Value;
             if (!string.IsNullOrWhiteSpace(audioUrl))
-                return NormalizeAudioUrl(audioUrl);
+                return audioUrl;
         }
 
         // 3. Последняя надежда: любая ссылка на аудиофайл в тексте страницы
         var fallback = Regex.Match(html, FallbackAudioUrlPattern, RegexOptions.IgnoreCase);
         if (fallback.Success)
-            return NormalizeAudioUrl(fallback.Value);
+            return fallback.Value;
 
         throw new Exception("В HTML страницы podcastaddict.com не удалось найти ссылку на аудиофайл.");
     }
@@ -238,13 +238,4 @@ public class PodcastAddictParser : IPodcastParser
     // при проблемах быстрее перейдем к запасной стратегии (curl).
     private HttpClient CreateHttpClient()
         => OutgoingHttpClient.Create(_httpClientFactory, _configuration["PodcastProxy"], FetchTimeout);
-
-    /// <summary>
-    /// Страница Podcast Addict отдаёт ссылки хостинга mave.digital через api.mave.digital,
-    /// но этот хост из некоторых сетей недоступен (DPI-фильтрация), тогда как сам CDN
-    /// (cdn.mave.digital) доступен напрямую и отдаёт тот же файл без подписи из редиректа.
-    /// Переписываем api -> cdn, чтобы скачивание шло напрямую с CDN.
-    /// </summary>
-    private static string NormalizeAudioUrl(string audioUrl)
-        => audioUrl.Replace("://api.mave.digital/", "://cdn.mave.digital/", StringComparison.OrdinalIgnoreCase);
 }
