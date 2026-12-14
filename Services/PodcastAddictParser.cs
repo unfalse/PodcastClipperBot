@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
@@ -48,6 +49,20 @@ public class PodcastAddictParser : IPodcastParser
     // а при неработающем прокси или блокировке хотим быстро перейти к запасной стратегии (curl),
     // а не держать пользователя в ожидании.
     private static readonly TimeSpan FetchTimeout = TimeSpan.FromSeconds(15);
+
+    // Лимит на один запрос страницы через curl: страница маленькая, дольше ждать бессмысленно.
+    private const int CurlMaxTimeSeconds = 20;
+
+    // Клиенты запасной стратегии, в порядке попытки. curl_safari15_3 — curl-impersonate
+    // с TLS-отпечатком Safari; он сам передаёт согласованную с отпечатком строку заголовков
+    // браузера, поэтому свой User-Agent для него не задаём. Системный curl имеет собственный
+    // отпечаток, который Cloudflare обычно не пропускает, — он остаётся последним вариантом
+    // (например, curl.exe на Windows, где curl-impersonate нет).
+    private static readonly (string Exe, bool SendsOwnBrowserHeaders)[] CurlClients =
+    {
+        ("curl_safari15_3", SendsOwnBrowserHeaders: true),
+        ("curl", SendsOwnBrowserHeaders: false),
+    };
 
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IConfiguration _configuration;
@@ -107,12 +122,12 @@ public class PodcastAddictParser : IPodcastParser
 
     /// <summary>
     /// Скачивает HTML страницы эпизода. Cloudflare на podcastaddict.com фильтрует клиентов
-    /// по TLS-отпечатку (ClientHello), и «проходимость» зависит от конкретного выхода в сеть:
-    /// на одних прокси пускает HttpClient, на других — только curl (и наоборот).
+    /// по TLS-отпечатку (ClientHello): обычным HttpClient и системному curl он отвечает
+    /// 403 (challenge-страница), а curl-impersonate с отпечатком Safari (curl_safari15_3) пропускает.
     /// Поэтому пробуем по очереди две стратегии:
-    ///   1) HttpClient (через PodcastProxy, если задан);
-    ///   2) при 403/429 (Cloudflare-challenge), сетевой ошибке или таймауте — системный curl
-    ///      с тем же прокси и User-Agent.
+    ///   1) HttpClient (через PodcastProxy, если задан) — он быстрее и иногда проходит;
+    ///   2) при 403/429 (Cloudflare-challenge), сетевой ошибке или таймауте — curl:
+    ///      сначала curl_safari15_3, затем системный curl; каждый — через прокси и напрямую.
     /// </summary>
     private async Task<string> FetchHtmlAsync(string rssUrl)
     {
@@ -153,13 +168,10 @@ public class PodcastAddictParser : IPodcastParser
             "HttpClient не смог скачать страницу podcastaddict.com ({Failure}); пробуем запасную стратегию — curl",
             httpClientFailure);
 
-        // --- Стратегия 2: системный curl ---
+        // --- Стратегия 2: curl (подробности каждой попытки пишутся в лог) ---
         var html = await TryFetchHtmlViaCurlAsync(rssUrl, proxyUrl);
         if (!string.IsNullOrWhiteSpace(html))
-        {
-            _logger.LogInformation("Страница podcastaddict.com получена через curl.");
             return html;
-        }
 
         throw new Exception(
             "Не удалось скачать страницу podcastaddict.com: не получилось ни через HttpClient " +
@@ -168,65 +180,130 @@ public class PodcastAddictParser : IPodcastParser
     }
 
     /// <summary>
-    /// GET через системный curl с браузерным User-Agent. Возвращает HTML или null,
-    /// если curl не установлен, не уложился в таймаут или получил challenge-страницу.
+    /// Запасная стратегия — GET страницы через curl: перебирает клиентов и маршруты до первого
+    /// успеха и пишет в лог исход каждой попытки. Возвращает HTML или null, если ни одна
+    /// комбинация не получила страницу (curl не установлен, таймаут, ошибка сети, Cloudflare).
     /// </summary>
-    private static async Task<string?> TryFetchHtmlViaCurlAsync(string rssUrl, string? proxyUrl)
+    private async Task<string?> TryFetchHtmlViaCurlAsync(string rssUrl, string? proxyUrl)
     {
-        try
+        // Маршруты: сначала через прокси (если настроен), затем напрямую — прокси может быть
+        // недоступен, а сайт доступен и без него.
+        var routes = string.IsNullOrWhiteSpace(proxyUrl)
+            ? new List<(string Name, string? Proxy)> { ("напрямую", null) }
+            : new List<(string Name, string? Proxy)> { ("через прокси", proxyUrl), ("напрямую", null) };
+
+        foreach (var client in CurlClients)
         {
-            var psi = new ProcessStartInfo
+            foreach (var (routeName, routeProxy) in routes)
             {
-                FileName = "curl",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false
-            };
-            psi.ArgumentList.Add("-sSL");
-            psi.ArgumentList.Add("--compressed");
-            psi.ArgumentList.Add("--max-time");
-            psi.ArgumentList.Add("20");
+                var process = StartCurl(client, routeProxy, rssUrl);
+                if (process is null)
+                {
+                    // Клиент не установлен — повторять его для остальных маршрутов бессмысленно.
+                    _logger.LogInformation("{Curl} не установлен.", client.Exe);
+                    break;
+                }
+
+                using (process)
+                {
+                    var (html, failure) = await ReadCurlOutputAsync(process);
+                    if (html is not null)
+                    {
+                        _logger.LogInformation(
+                            "Страница podcastaddict.com получена через {Curl} ({Route}).",
+                            client.Exe, routeName);
+                        return html;
+                    }
+
+                    _logger.LogWarning(
+                        "{Curl} ({Route}) не смог скачать страницу podcastaddict.com: {Failure}",
+                        client.Exe, routeName, failure);
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Запускает curl для GET-запроса страницы. Возвращает процесс или null, если клиент
+    /// не установлен (curl_safari15_3 есть только в Docker-образе бота).
+    /// </summary>
+    private static Process? StartCurl((string Exe, bool SendsOwnBrowserHeaders) client, string? proxyUrl, string rssUrl)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = client.Exe,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        psi.ArgumentList.Add("-sS");
+        psi.ArgumentList.Add("-L");
+        // Ответ с кодом 4xx/5xx (в том числе Cloudflare-challenge) — это ошибка, а не HTML страницы.
+        psi.ArgumentList.Add("-f");
+        psi.ArgumentList.Add("--compressed");
+        psi.ArgumentList.Add("--max-time");
+        psi.ArgumentList.Add(CurlMaxTimeSeconds.ToString());
+        if (!client.SendsOwnBrowserHeaders)
+        {
             psi.ArgumentList.Add("-A");
             psi.ArgumentList.Add(UserAgent);
-            if (!string.IsNullOrWhiteSpace(proxyUrl))
-            {
-                psi.ArgumentList.Add("--proxy");
-                psi.ArgumentList.Add(proxyUrl);
-            }
-            psi.ArgumentList.Add(rssUrl);
-
-            using var process = Process.Start(psi);
-            if (process is null)
-                return null;
-
-            // Читаем оба потока асинхронно до ожидания выхода, иначе curl может зависнуть на полном буфере.
-            var stdoutTask = process.StandardOutput.ReadToEndAsync();
-            var stderrTask = process.StandardError.ReadToEndAsync();
-
-            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
-            try
-            {
-                await process.WaitForExitAsync(timeoutCts.Token);
-            }
-            catch (OperationCanceledException)
-            {
-                process.Kill();
-                return null;
-            }
-
-            var html = await stdoutTask;
-
-            // Пустой ответ или страница Cloudflare-challenge — считаем, что curl не прошел.
-            if (string.IsNullOrWhiteSpace(html) || html.Contains("challenges.cloudflare.com"))
-                return null;
-
-            return html;
         }
-        catch
+        if (!string.IsNullOrWhiteSpace(proxyUrl))
         {
-            // curl не установлен или недоступен — фолбэка нет, это допустимая ситуация.
+            psi.ArgumentList.Add("--proxy");
+            psi.ArgumentList.Add(proxyUrl);
+        }
+        psi.ArgumentList.Add(rssUrl);
+
+        try
+        {
+            return Process.Start(psi);
+        }
+        catch (Exception ex) when (ex is Win32Exception or FileNotFoundException)
+        {
             return null;
         }
+    }
+
+    /// <summary>
+    /// Дочитывает вывод curl до завершения процесса. Возвращает (HTML, null) при успехе
+    /// либо (null, причину): таймаут, ошибка curl или страница Cloudflare-challenge.
+    /// </summary>
+    private static async Task<(string? Html, string? Failure)> ReadCurlOutputAsync(Process process)
+    {
+        // Читаем оба потока асинхронно до ожидания выхода, иначе curl может зависнуть на полном буфере.
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(CurlMaxTimeSeconds + 5));
+        try
+        {
+            await process.WaitForExitAsync(timeoutCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            process.Kill();
+            return (null, "превышено время ожидания");
+        }
+
+        var html = await stdoutTask;
+
+        if (process.ExitCode == 0 && !string.IsNullOrWhiteSpace(html))
+        {
+            // Страница Cloudflare-challenge — это не страница эпизода.
+            if (html.Contains("challenges.cloudflare.com", StringComparison.Ordinal))
+                return (null, "Cloudflare-challenge");
+
+            return (html, null);
+        }
+
+        // Первая строка stderr объясняет причину: например, "curl: (22) The requested URL returned error: 403".
+        var stderr = (await stderrTask).Trim();
+        return (null, stderr.Length == 0
+            ? $"код завершения {process.ExitCode}"
+            : stderr.Split('\n')[0].Trim());
     }
 
     /// <summary>
