@@ -17,6 +17,14 @@ public class AudioDownloader : IAudioDownloader
     private static readonly TimeSpan DirectConnectTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan ProxyConnectTimeout = TimeSpan.FromSeconds(60);
 
+    // Некоторые хостинги недоступны из текущей сети, но отдают тот же файл с другого узла.
+    // api.mave.digital (URL, который указан на странице) не проходит TLS-рукопожатие из
+    // России, а тот же путь на cdn.mave.digital отдаёт тот же файл.
+    private static readonly (string From, string To)[] Mirrors =
+    {
+        ("api.mave.digital", "cdn.mave.digital"),
+    };
+
     // Запасная стратегия — curl_safari15_3 (TLS-отпечаток настоящего Safari):
     // часть хостингов не отвечает обычным клиентам на рукопожатии TLS, а этот проходит,
     // хотя и не с первой попытки, поэтому повторяем несколько раз.
@@ -40,6 +48,33 @@ public class AudioDownloader : IAudioDownloader
 
     public async Task<string> DownloadAudioAsync(string audioUrl, string destinationPath)
     {
+        var proxyUrl = _configuration["PodcastProxy"];
+
+        var failures = new List<string>();
+        foreach (var url in GetDownloadUrls(audioUrl))
+        {
+            try
+            {
+                return await TryDownloadAudioAsync(url, destinationPath, proxyUrl);
+            }
+            catch (Exception ex)
+            {
+                failures.Add(ex.Message);
+            }
+        }
+
+        throw new Exception(
+            $"Не удалось скачать аудио (URL: {audioUrl}). Причины:\n" +
+            string.Join("\n", failures));
+    }
+
+    /// <summary>
+    /// Полный набор попыток для одного URL: HttpClient (прямо, через прокси) и curl_safari15_3
+    /// (прямо, через прокси). Выбрасывает исключение с перечислением причин, если ни одна
+    /// попытка не сработала.
+    /// </summary>
+    private async Task<string> TryDownloadAudioAsync(string audioUrl, string destinationPath, string? proxyUrl)
+    {
         // Попытка 1: напрямую. Российские аудиохостинги (например, mave.digital), как правило,
         // доступны только так — через зарубежный прокси они могут не открываться.
         // Клиент живёт до конца метода: ответ читается потоком, пока он не закрыт.
@@ -51,8 +86,6 @@ public class AudioDownloader : IAudioDownloader
             await SaveResponseAsync(directResponse, destinationPath);
             return destinationPath;
         }
-
-        var proxyUrl = _configuration["PodcastProxy"];
 
         string? proxyFailure = null;
         if (!string.IsNullOrWhiteSpace(proxyUrl))
@@ -101,6 +134,25 @@ public class AudioDownloader : IAudioDownloader
             $"Не удалось скачать аудио (напрямую: {directFailure}" +
             (proxyFailure is null ? string.Empty : $"; через прокси: {proxyFailure}") +
             $"; curl_safari15_3: {impersonateFailure}).");
+    }
+
+    /// <summary>
+    /// URL к скачиванию: сначала зеркала, затем оригинальный. Зеркала перечисляем первыми,
+    /// чтобы не тратить время на URL, который в текущей сети окажется недоступным
+    /// (например, api.mave.digital блокирует TLS, а тот же путь на cdn.mave.digital
+    /// отдаёт файл).
+    /// </summary>
+    private static IEnumerable<string> GetDownloadUrls(string audioUrl)
+    {
+        foreach (var (from, to) in Mirrors)
+        {
+            if (audioUrl.Contains($"{from}/", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return audioUrl.Replace($"{from}/", $"{to}/", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        yield return audioUrl;
     }
 
     /// <summary>
